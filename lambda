@@ -1,0 +1,223 @@
+import json
+import boto3
+import os
+from quipclient import quip
+from datetime import datetime
+import time
+import traceback
+
+# environment variables
+quip_folder_id = os.environ.get('quip_folder_id')
+s3_bucket = os.environ.get('s3_bucket')
+
+
+def rate_limited_api_call(func, *args, **kwargs):
+    """Retry API calls with exponential backoff."""
+    max_retries = 5
+    for i in range(max_retries):
+        try:
+            return func(*args, **kwargs)
+        except Exception as e:
+            if i < max_retries - 1:
+                print(f"API call failed, attempt {i+1} of {max_retries}. Retrying...")
+                time.sleep(2 ** i)
+            else:
+                raise
+
+
+def lambda_handler(event, context):
+    try:
+        # initialize clients
+        quip_access_token = get_secret()
+        quip_client = quip.QuipClient(
+            access_token=quip_access_token,
+            base_url='https://platform.quip-amazon.com'
+        )
+        s3_client = boto3.client('s3')
+
+        print("Connected to Quip and S3")
+
+        # timeout safety
+        start_time = datetime.now()
+        max_execution_time = context.get_remaining_time_in_millis() / 1000 - 10  # buffer
+
+        # process folders and files
+        processed_items = process_folder(
+            quip_client,
+            s3_client,
+            quip_folder_id,
+            s3_bucket,
+            folder_prefix='',
+            start_time=start_time,
+            max_execution_time=max_execution_time
+        )
+
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'message': 'folder processing executed successfully',
+                'processed_items': processed_items
+            })
+        }
+
+    except Exception as e:
+        print("Error in lambda_handler:", str(e))
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': str(e)})
+        }
+
+
+def get_safe_title(item, default_prefix="item"):
+    """Extract a safe, readable title for folders/docs"""
+    title = (
+        item.get("title")
+        or item.get("name")
+        or item.get("thread_id")
+        or item.get("folder_id")
+        or f"{default_prefix}_unknown"
+    )
+    safe_title = ''.join(c for c in title if c.isalnum() or c in (' ', '-', '_')).strip()
+    return safe_title or f"{default_prefix}_untitled"
+
+
+def process_folder(quip_client, s3_client, folder_id, bucket,
+                   folder_prefix='', start_time=None, max_execution_time=None):
+    """Recursively process folders and files"""
+    processed_items = []
+    folder = None  # Initialize folder to prevent UnboundLocalError
+
+    try:
+        # timeout check
+        if start_time and max_execution_time:
+            if (datetime.now() - start_time).total_seconds() >= max_execution_time:
+                print("Timeout approaching, returning processed items so far")
+                return processed_items
+
+        # get folder info
+        folder = rate_limited_api_call(quip_client.get_folder, folder_id)
+        folder_title = folder.get('folder', {}).get('title', 'Unknown')
+        safe_folder_title = ''.join(c for c in folder_title if c.isalnum() or c in (' ', '-', '_')).strip()
+
+        print("Processing folder:", safe_folder_title)
+
+        # build folder path
+        current_prefix = f"{folder_prefix}/{safe_folder_title}" if folder_prefix else safe_folder_title
+
+        # process each child
+        folder_items = get_all_folder_items(quip_client, folder_id)
+        for child in folder_items:
+            if start_time and max_execution_time:
+                if (datetime.now() - start_time).total_seconds() >= max_execution_time:
+                    print("Timeout approaching, returning processed items so far")
+                    return processed_items
+
+            if not isinstance(child, dict):
+                print(f"Skipping invalid child: {child}")
+                continue
+
+            if 'thread_id' in child:
+                thread = rate_limited_api_call(quip_client.get_thread, child['thread_id'])
+                doc_title = thread.get('thread', {}).get('title', 'Untitled')
+                doc_info = process_document(
+                    quip_client,
+                    s3_client,
+                    child['thread_id'],
+                    bucket,
+                    current_prefix + "/",  # folder-style path
+                    doc_title
+                )
+                processed_items.append(doc_info)
+
+            elif 'folder_id' in child:
+                subfolder_items = process_folder(
+                    quip_client,
+                    s3_client,
+                    child['folder_id'],
+                    bucket,
+                    current_prefix,
+                    start_time,
+                    max_execution_time
+                )
+                processed_items.extend(subfolder_items)
+
+            else:
+                print(f"Unknown item type: {child}")
+                processed_items.append({
+                    'title': str(child),
+                    'error': 'unknown item type',
+                    'type': 'unknown_type_error'
+                })
+
+    except Exception as e:
+        print(f"Error processing folder {folder_id}: {str(e)}")
+        print("Stack trace:", traceback.format_exc())
+        processed_items.append({
+            'title': folder.get('folder', {}).get('title', 'Unknown') if folder else f"Folder {folder_id}",
+            'error': str(e),
+            'type': 'folder_error'
+        })
+
+    return processed_items
+
+
+def get_all_folder_items(quip_client, folder_id):
+    """Fetch all items (children) in a folder safely"""
+    try:
+        response = rate_limited_api_call(quip_client.get_folder, folder_id)
+        return response.get('children', [])
+    except Exception as e:
+        print(f"Error getting folder items for {folder_id}: {str(e)}")
+        return []
+
+
+def s3_object_exists(s3_client, bucket, key):
+    """Check if an S3 object exists"""
+    try:
+        s3_client.head_object(Bucket=bucket, Key=key)
+        return True
+    except s3_client.exceptions.ClientError as e:
+        if e.response['Error']['Code'] == '404':
+            return False
+        else:
+            raise
+
+
+def process_document(quip_client, s3_client, thread_id, bucket, prefix, title):
+    """Process a single document, skip if already in S3"""
+    try:
+        thread = rate_limited_api_call(quip_client.get_thread, thread_id)
+        html_content = thread.get('html', '')
+
+        title = thread.get('thread', {}).get('title', title)
+        safe_title = ''.join(c for c in title if c.isalnum() or c in (' ', '-', '_')).strip()
+        s3_key = f"{prefix}{safe_title}.html"
+
+        if s3_object_exists(s3_client, bucket, s3_key):
+            print(f"Skipping {s3_key}, already exists")
+            return {'thread_id': thread_id, 'title': title, 's3_key': s3_key, 'skipped': True}
+
+        print(f"Uploading: {s3_key}")
+        s3_client.put_object(Bucket=bucket, Key=s3_key, Body=html_content, ContentType='text/html')
+
+        return {'thread_id': thread_id, 'title': title, 's3_key': s3_key}
+
+    except Exception as e:
+        print(f"Error processing document {thread_id}: {str(e)}")
+        return {'thread_id': thread_id, 'title': title, 'error': str(e), 'type': 'document_error'}
+
+
+def get_secret():
+    secret_name = "accesstoken-secret"
+    region_name = "us-east-1"
+
+    session = boto3.session.Session()
+    client = session.client(service_name='secretsmanager', region_name=region_name)
+
+    try:
+        response = client.get_secret_value(SecretId=secret_name)
+    except ClientError as e:
+        raise e
+
+    secret = json.loads(response['SecretString'])
+    return secret['accessToken']
